@@ -1,0 +1,14 @@
+{
+  "app": "mvn -q compile exec:java -Dexec.mainClass=com.example.backup.BackupStrategyApp",
+  "watch": {
+    "include": ["src/**"],
+    "exclude": ["target/**", "cdk.out/**", "**/*.md"]
+  },
+  "context": {
+    "@aws-cdk/aws-lambda:recognizeLayerVersion": true,
+    "@aws-cdk/core:checkSecretUsage": true,
+    "@aws-cdk/core:target-partitions": ["aws", "aws-cn"],
+    "@aws-cdk/aws-s3:createDefaultLoggingPolicy": true,
+    "@aws-cdk/aws-iam:minimizePolicies": true
+  }
+}
