@@ -4,8 +4,8 @@ CDK (v2) Java port of the `cloudformation.yaml` backup-strategy template:
 an encrypted/versioned S3 backup bucket with a Standard → IA → Glacier →
 Deep Archive lifecycle (plus optional Intelligent-Tiering), a dedicated
 access-log bucket, a KMS-encrypted CloudWatch log group, an SNS topic
-(with optional email subscription), a Lambda backup orchestrator on daily
-+ weekly EventBridge schedules, CloudWatch alarms + dashboard, and an
+(with optional email subscription), a Lambda backup orchestrator on daily and 
+weekly EventBridge schedules, CloudWatch alarms + dashboard, and an
 optional cross-region-style DR bucket with S3 replication.
 
 ## Project layout
