@@ -616,6 +616,9 @@ public class BackupStrategyStack extends Stack {
                     "Status", "Enabled",
                     "Priority", 1,
                     "Filter", map("Prefix", "backups/"),
+                    // Required with Filter. Disabled so that deletions in the
+                    // primary bucket do not hide the DR copies.
+                    "DeleteMarkerReplication", map("Status", "Disabled"),
                     "Destination", destination);
 
             Map<String, Object> replicationConfig = map(
