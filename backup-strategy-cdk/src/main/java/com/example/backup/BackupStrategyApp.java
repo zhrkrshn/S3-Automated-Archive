@@ -41,17 +41,32 @@ public class BackupStrategyApp {
         config.enableCrossRegionReplication = contextBool(app, "enableCrossRegionReplication", config.enableCrossRegionReplication);
         config.disasterRecoveryRegion = context(app, "disasterRecoveryRegion", config.disasterRecoveryRegion);
 
-        new BackupStrategyStack(app, "BackupStrategyStack",
+        String account = System.getenv("CDK_DEFAULT_ACCOUNT");
+
+        BackupStrategyStack backupStack = new BackupStrategyStack(app, "BackupStrategyStack",
                 StackProps.builder()
                         .env(Environment.builder()
-                                .account(System.getenv("CDK_DEFAULT_ACCOUNT"))
+                                .account(account)
                                 .region(System.getenv("CDK_DEFAULT_REGION"))
                                 .build())
-                        .description("Comprehensive backup strategy using S3 with intelligent lifecycle "
-                                + "transitions to Glacier storage classes, automated backup scheduling with "
-                                + "Lambda functions, and event-driven notifications through EventBridge")
+                        .description("Scheduled S3 backups with lifecycle transitions to Glacier "
+                                + "storage classes, monitoring and notifications")
                         .build(),
                 config);
+
+        if (config.enableCrossRegionReplication) {
+            DisasterRecoveryStack drStack = new DisasterRecoveryStack(app, "BackupStrategyDRStack",
+                    StackProps.builder()
+                            .env(Environment.builder()
+                                    .account(account)
+                                    .region(config.disasterRecoveryRegion)
+                                    .build())
+                            .description("Replica of the backup bucket in a second region")
+                            .build(),
+                    config);
+            // The DR bucket must exist before replication to it can be set up.
+            backupStack.addDependency(drStack);
+        }
 
         app.synth();
     }
