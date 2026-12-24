@@ -652,7 +652,7 @@ public class BackupStrategyStack extends Stack {
                 "https://" + this.getRegion() + ".console.aws.amazon.com/cloudwatch/home?region=" + this.getRegion()
                         + "#dashboards:name=" + backupDashboard.getDashboardName());
         output("BackupLogGroupKMSKeyId", "KMS Key ID for CloudWatch logs encryption", backupLogGroupKmsKey.getKeyId());
-        output("BackupLogGroupKMSKeyAlias", "KMS Key Alias for CloudWatch logs encryption", backupLogGroupKmsKeyAlias.getAliasName());
+        output("BackupLogGroupKMSKeyAliasName", "KMS Key Alias for CloudWatch logs encryption", backupLogGroupKmsKeyAlias.getAliasName());
         output("BackupLambdaRoleArn", "ARN of the backup Lambda execution role", backupLambdaRole.getRoleArn());
         output("S3ConsoleURL", "URL to view the backup bucket in the S3 console",
                 "https://s3.console.aws.amazon.com/s3/buckets/" + backupBucket.getBucketName()
