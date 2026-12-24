@@ -51,7 +51,6 @@ import software.amazon.awscdk.services.sns.Topic;
 import software.amazon.awscdk.services.sns.subscriptions.EmailSubscription;
 import software.constructs.Construct;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -297,15 +296,6 @@ public class BackupStrategyStack extends Stack {
 
         Bucket backupBucket = backupBucketBuilder.build();
         Tags.of(backupBucket).add("Purpose", "PrimaryBackup");
-
-        // S3 -> CloudWatch Logs event notification (no native L2 helper for a
-        // CloudWatch Logs destination, so this uses an L1 property override).
-        CfnBucket cfnBackupBucket = (CfnBucket) backupBucket.getNode().getDefaultChild();
-        List<Object> cloudWatchConfigurations = new ArrayList<>();
-        cloudWatchConfigurations.add(map(
-                "Event", "s3:ObjectCreated:*",
-                "CloudWatchConfiguration", map("LogGroupName", backupLogGroup.getLogGroupName())));
-        cfnBackupBucket.addPropertyOverride("NotificationConfiguration.CloudWatchConfigurations", cloudWatchConfigurations);
 
         // ------------------------------------------------------------------
         // SNS notification topic
@@ -632,6 +622,7 @@ public class BackupStrategyStack extends Stack {
                     "Role", crossRegionReplicationRole.getRoleArn(),
                     "Rules", List.of(replicationRule));
 
+            CfnBucket cfnBackupBucket = (CfnBucket) backupBucket.getNode().getDefaultChild();
             cfnBackupBucket.addPropertyOverride("ReplicationConfiguration", replicationConfig);
             cfnBackupBucket.getNode().addDependency(crossRegionReplicationRole);
         }
