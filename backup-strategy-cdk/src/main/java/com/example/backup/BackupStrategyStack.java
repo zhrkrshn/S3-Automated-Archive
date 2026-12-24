@@ -31,7 +31,6 @@ import software.amazon.awscdk.services.iam.PolicyStatement;
 import software.amazon.awscdk.services.iam.Role;
 import software.amazon.awscdk.services.iam.ServicePrincipal;
 import software.amazon.awscdk.services.kms.Alias;
-import software.amazon.awscdk.services.kms.IAlias;
 import software.amazon.awscdk.services.kms.Key;
 import software.amazon.awscdk.services.lambda.Code;
 import software.amazon.awscdk.services.lambda.Function;
@@ -42,6 +41,7 @@ import software.amazon.awscdk.services.s3.BlockPublicAccess;
 import software.amazon.awscdk.services.s3.Bucket;
 import software.amazon.awscdk.services.s3.BucketEncryption;
 import software.amazon.awscdk.services.s3.CfnBucket;
+import software.amazon.awscdk.services.s3.IBucket;
 import software.amazon.awscdk.services.s3.IntelligentTieringConfiguration;
 import software.amazon.awscdk.services.s3.LifecycleRule;
 import software.amazon.awscdk.services.s3.NoncurrentVersionTransition;
@@ -58,21 +58,23 @@ import java.util.Map;
 /**
  * CDK translation of the "Comprehensive backup strategy" CloudFormation template.
  *
- * <p>Implements: an encrypted &amp; versioned S3 backup bucket with a
+ * <p>Implements: a source bucket for the files to back up, a separate
+ * encrypted &amp; versioned S3 backup bucket with a
  * Standard -&gt; IA -&gt; Glacier -&gt; Deep Archive lifecycle (plus optional
  * Intelligent-Tiering), a separate access-log bucket, a KMS-encrypted
  * CloudWatch log group, an SNS notification topic (with optional email
  * subscription), a Lambda-based backup orchestrator invoked on daily/weekly
  * EventBridge schedules, a set of CloudWatch alarms, a monitoring dashboard,
- * and an optional cross-region replication (DR) bucket.
+ * and optional replication to a bucket in another region
+ * ({@link DisasterRecoveryStack}).
  *
  * <p>Design notes on the CloudFormation -&gt; CDK translation:
  * <ul>
  *   <li>CloudFormation {@code Parameters} become typed fields on {@link Config},
  *       supplied to the stack constructor (the idiomatic CDK equivalent -
  *       resolved at synthesis time instead of deploy time). {@link #validate}
- *       enforces the same allowed-value / min / max constraints the template
- *       declared via {@code AllowedValues}/{@code AllowedPattern}/{@code MinValue}/{@code MaxValue}.</li>
+ *       rejects invalid values, as {@code AllowedValues}/{@code MinValue}/{@code MaxValue}
+ *       did in the template.</li>
  *   <li>CloudFormation {@code Conditions} become plain Java {@code if} statements,
  *       since {@link Config} values are known when the app synthesizes.</li>
  *   <li>The {@code RandomId} custom resource is reimplemented against the CDK
@@ -89,11 +91,6 @@ import java.util.Map;
  *       {@code BackupBucket} construct instead (via the L2 prop for
  *       Intelligent-Tiering, and via an L1 property override for
  *       replication), which is both more correct and more idiomatic CDK.</li>
- *   <li>The DR bucket is created in the same stack/region as the primary
- *       bucket, matching what the original single-stack template actually
- *       deploys. True cross-*region* redundancy would require deploying a
- *       second stack (e.g. via a pipeline or multiple {@code cdk deploy}
- *       targets) with {@code env.region} set to {@code disasterRecoveryRegion}.</li>
  * </ul>
  */
 public class BackupStrategyStack extends Stack {
@@ -111,7 +108,7 @@ public class BackupStrategyStack extends Stack {
         public int transitionToGlacierDays = 90;
         public int transitionToDeepArchiveDays = 365;
 
-        public int lambdaTimeoutSeconds = 300;
+        public int lambdaTimeoutSeconds = 900;
         public int lambdaMemorySizeMb = 256;
 
         public String dailyBackupSchedule = "cron(0 2 * * ? *)";
@@ -134,7 +131,7 @@ public class BackupStrategyStack extends Stack {
                 throw new IllegalArgumentException("notificationEmail must be a valid email address or empty");
             }
             requireRange("retainObjectsAfterDeletionDays", retainObjectsAfterDeletionDays, 365, 10000);
-            requireRange("transitionToIADays", transitionToIADays, 1, 365);
+            requireRange("transitionToIADays", transitionToIADays, 30, 365);
             requireRange("transitionToGlacierDays", transitionToGlacierDays, 30, 730);
             requireRange("transitionToDeepArchiveDays", transitionToDeepArchiveDays, 90, 3650);
             requireRange("lambdaTimeoutSeconds", lambdaTimeoutSeconds, 60, 900);
@@ -143,6 +140,12 @@ public class BackupStrategyStack extends Stack {
                     "eu-west-1", "eu-central-1", "ap-southeast-1", "ap-northeast-1");
             if (!allowedRegions.contains(disasterRecoveryRegion)) {
                 throw new IllegalArgumentException("disasterRecoveryRegion must be one of " + allowedRegions);
+            }
+            // S3 limits bucket names to 63 characters; account IDs have 12 digits.
+            int drNameLength = DisasterRecoveryStack.bucketName(this, "123456789012").length();
+            if (enableCrossRegionReplication && drNameLength > 63) {
+                throw new IllegalArgumentException("projectName is too long for the DR bucket name; shorten it by "
+                        + (drNameLength - 63) + " characters");
             }
         }
 
@@ -172,7 +175,7 @@ public class BackupStrategyStack extends Stack {
         // ------------------------------------------------------------------
         Function randomIdHandler = Function.Builder.create(this, "RandomIdFunction")
                 .functionName(projectName + "-random-id-generator-" + environment)
-                .runtime(Runtime.PYTHON_3_9)
+                .runtime(Runtime.PYTHON_3_13)
                 .handler("index.handler")
                 .code(Code.fromAsset("src/main/resources/lambda/random-id"))
                 .timeout(Duration.seconds(60))
@@ -247,38 +250,37 @@ public class BackupStrategyStack extends Stack {
         Tags.of(accessLogBucket).add("Purpose", "AccessLogs");
 
         // ------------------------------------------------------------------
+        // Source bucket: users upload the files to back up here. It is separate
+        // from the backups, and its files are never archived, because archived
+        // objects cannot be copied.
+        // ------------------------------------------------------------------
+        Bucket sourceBucket = Bucket.Builder.create(this, "SourceBucket")
+                .bucketName(projectName + "-source-" + environment + "-" + randomIdSuffix)
+                .encryption(BucketEncryption.S3_MANAGED)
+                .versioned(true)
+                .blockPublicAccess(BlockPublicAccess.BLOCK_ALL)
+                .lifecycleRules(List.of(LifecycleRule.builder()
+                        .id("SourceLifecycleRule")
+                        .enabled(true)
+                        .noncurrentVersionExpiration(Duration.days(30))
+                        .abortIncompleteMultipartUploadAfter(Duration.days(7))
+                        .build()))
+                .serverAccessLogsBucket(accessLogBucket)
+                .serverAccessLogsPrefix("source-access-logs/")
+                .removalPolicy(RemovalPolicy.RETAIN)
+                .build();
+        Tags.of(sourceBucket).add("Purpose", "BackupSource");
+
+        // ------------------------------------------------------------------
         // Primary backup bucket
         // ------------------------------------------------------------------
-        List<Transition> backupTransitions = List.of(
-                Transition.builder().storageClass(StorageClass.INFREQUENT_ACCESS)
-                        .transitionAfter(Duration.days(cfg.transitionToIADays)).build(),
-                Transition.builder().storageClass(StorageClass.GLACIER)
-                        .transitionAfter(Duration.days(cfg.transitionToGlacierDays)).build(),
-                Transition.builder().storageClass(StorageClass.DEEP_ARCHIVE)
-                        .transitionAfter(Duration.days(cfg.transitionToDeepArchiveDays)).build());
-
-        List<NoncurrentVersionTransition> backupNoncurrentTransitions = List.of(
-                NoncurrentVersionTransition.builder().storageClass(StorageClass.INFREQUENT_ACCESS)
-                        .transitionAfter(Duration.days(cfg.transitionToIADays)).build(),
-                NoncurrentVersionTransition.builder().storageClass(StorageClass.GLACIER)
-                        .transitionAfter(Duration.days(cfg.transitionToGlacierDays)).build());
-
-        LifecycleRule backupLifecycleRule = LifecycleRule.builder()
-                .id("BackupLifecycleRule")
-                .enabled(true)
-                .transitions(backupTransitions)
-                .noncurrentVersionTransitions(backupNoncurrentTransitions)
-                .noncurrentVersionExpiration(Duration.days(cfg.retainObjectsAfterDeletionDays))
-                .abortIncompleteMultipartUploadAfter(Duration.days(7))
-                .build();
-
         Bucket.Builder backupBucketBuilder = Bucket.Builder.create(this, "BackupBucket")
                 .bucketName((projectName + "-backup-" + environment + "-" + randomIdSuffix))
                 .encryption(BucketEncryption.S3_MANAGED)
                 .bucketKeyEnabled(true)
                 .versioned(true)
                 .blockPublicAccess(BlockPublicAccess.BLOCK_ALL)
-                .lifecycleRules(List.of(backupLifecycleRule))
+                .lifecycleRules(List.of(backupLifecycleRule("BackupLifecycleRule", cfg)))
                 .serverAccessLogsBucket(accessLogBucket)
                 .serverAccessLogsPrefix("backup-access-logs/")
                 .removalPolicy(RemovalPolicy.RETAIN);
@@ -300,12 +302,23 @@ public class BackupStrategyStack extends Stack {
         // ------------------------------------------------------------------
         // SNS notification topic
         // ------------------------------------------------------------------
-        IAlias snsManagedKey = Alias.fromAliasName(this, "SnsManagedKey", "alias/aws/sns");
+        // CloudWatch alarms cannot publish to a topic that uses the AWS-managed
+        // aws/sns key, because that key's policy cannot be changed to allow them.
+        Key notificationKmsKey = Key.Builder.create(this, "NotificationKMSKey")
+                .description("KMS key for backup strategy SNS notifications")
+                .removalPolicy(RemovalPolicy.DESTROY)
+                .build();
+        notificationKmsKey.addToResourcePolicy(PolicyStatement.Builder.create()
+                .effect(Effect.ALLOW)
+                .principals(List.<IPrincipal>of(new ServicePrincipal("cloudwatch.amazonaws.com")))
+                .actions(List.of("kms:Decrypt", "kms:GenerateDataKey*"))
+                .resources(List.of("*"))
+                .build());
 
         Topic backupNotificationTopic = Topic.Builder.create(this, "BackupNotificationTopic")
                 .topicName(projectName + "-backup-notifications-" + environment)
                 .displayName("Backup Strategy Notifications")
-                .masterKey(snsManagedKey)
+                .masterKey(notificationKmsKey)
                 .build();
 
         Map<String, Object> sourceAccountCondition = map(
@@ -338,11 +351,19 @@ public class BackupStrategyStack extends Stack {
 
         backupLambdaRole.addToPolicy(PolicyStatement.Builder.create()
                 .effect(Effect.ALLOW)
-                .actions(List.of("s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:PutObjectAcl",
-                        "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ListBucket", "s3:ListBucketVersions",
-                        "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:RestoreObject", "s3:GetObjectAttributes"))
+                .actions(List.of("s3:GetObject", "s3:GetObjectTagging", "s3:ListBucket"))
+                .resources(List.of(sourceBucket.getBucketArn(), sourceBucket.arnForObjects("*")))
+                .build());
+
+        // No delete permissions: the Lambda can add backups but never remove them.
+        backupLambdaRole.addToPolicy(PolicyStatement.Builder.create()
+                .effect(Effect.ALLOW)
+                .actions(List.of("s3:GetObject", "s3:PutObject", "s3:PutObjectTagging",
+                        "s3:AbortMultipartUpload", "s3:ListBucket"))
                 .resources(List.of(backupBucket.getBucketArn(), backupBucket.arnForObjects("*")))
                 .build());
+
+        notificationKmsKey.grantEncryptDecrypt(backupLambdaRole);
 
         backupLambdaRole.addToPolicy(PolicyStatement.Builder.create()
                 .effect(Effect.ALLOW)
@@ -374,19 +395,23 @@ public class BackupStrategyStack extends Stack {
                 .build());
 
         Map<String, String> lambdaEnv = new LinkedHashMap<>();
+        lambdaEnv.put("SOURCE_BUCKET", sourceBucket.getBucketName());
         lambdaEnv.put("BACKUP_BUCKET", backupBucket.getBucketName());
         lambdaEnv.put("SNS_TOPIC_ARN", backupNotificationTopic.getTopicArn());
-        lambdaEnv.put("LOG_GROUP_NAME", backupLogGroup.getLogGroupName());
         lambdaEnv.put("PROJECT_NAME", projectName);
         lambdaEnv.put("ENVIRONMENT", environment);
 
         Function backupLambdaFunction = Function.Builder.create(this, "BackupLambdaFunction")
                 .functionName(projectName + "-backup-orchestrator-" + environment)
-                .runtime(Runtime.PYTHON_3_9)
+                .runtime(Runtime.PYTHON_3_13)
                 .handler("index.lambda_handler")
                 .timeout(Duration.seconds(cfg.lambdaTimeoutSeconds))
                 .memorySize(cfg.lambdaMemorySizeMb)
                 .role(backupLambdaRole)
+                .logGroup(backupLogGroup)
+                // A failed run raises an error. Do not let Lambda repeat it: the
+                // failure is reported, and the next scheduled run tries again.
+                .retryAttempts(0)
                 .code(Code.fromAsset("src/main/resources/lambda/backup-orchestrator"))
                 .environment(lambdaEnv)
                 .build();
@@ -426,32 +451,32 @@ public class BackupStrategyStack extends Stack {
         // ------------------------------------------------------------------
         // CloudWatch alarms
         // ------------------------------------------------------------------
-        Metric backupSuccessMetric = Metric.Builder.create()
-                .namespace("BackupStrategy").metricName("BackupSuccess")
-                .statistic("Sum").period(Duration.minutes(5)).build();
+        Map<String, String> deploymentDimensions = Map.of("Project", projectName, "Environment", environment);
 
         Alarm backupFailureAlarm = Alarm.Builder.create(this, "BackupFailureAlarm")
                 .alarmName(projectName + "-backup-failure-" + environment)
                 .alarmDescription("Alert when backup operations fail")
-                .metric(backupSuccessMetric)
+                .metric(Metric.Builder.create()
+                        .namespace("BackupStrategy").metricName("BackupFailure")
+                        .dimensionsMap(deploymentDimensions)
+                        .statistic("Sum").period(Duration.minutes(5)).build())
                 .evaluationPeriods(1)
                 .threshold(1)
-                .comparisonOperator(ComparisonOperator.LESS_THAN_THRESHOLD)
-                .treatMissingData(TreatMissingData.BREACHING)
+                .comparisonOperator(ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD)
+                // No data only means that no backup ran in this period.
+                .treatMissingData(TreatMissingData.NOT_BREACHING)
                 .build();
         backupFailureAlarm.addAlarmAction(new SnsAction(backupNotificationTopic));
-        backupFailureAlarm.addOkAction(new SnsAction(backupNotificationTopic));
-
-        Metric backupDurationMetric = Metric.Builder.create()
-                .namespace("BackupStrategy").metricName("BackupDuration")
-                .statistic("Average").period(Duration.minutes(5)).build();
 
         Alarm backupDurationAlarm = Alarm.Builder.create(this, "BackupDurationAlarm")
                 .alarmName(projectName + "-backup-duration-" + environment)
-                .alarmDescription("Alert when backup operations take too long")
-                .metric(backupDurationMetric)
-                .evaluationPeriods(2)
-                .threshold(600)
+                .alarmDescription("Alert when a backup uses over 80% of the Lambda timeout")
+                .metric(Metric.Builder.create()
+                        .namespace("BackupStrategy").metricName("BackupDuration")
+                        .dimensionsMap(deploymentDimensions)
+                        .statistic("Maximum").period(Duration.minutes(5)).build())
+                .evaluationPeriods(1)
+                .threshold(cfg.lambdaTimeoutSeconds * 0.8)
                 .comparisonOperator(ComparisonOperator.GREATER_THAN_THRESHOLD)
                 .treatMissingData(TreatMissingData.NOT_BREACHING)
                 .build();
@@ -507,17 +532,17 @@ public class BackupStrategyStack extends Stack {
         GraphWidget successWidget = GraphWidget.Builder.create()
                 .title("Backup Success Rate").width(12).height(6)
                 .left(List.<IMetric>of(
-                        metricFor("BackupSuccess", "incremental", "Sum"),
-                        metricFor("BackupSuccess", "full", "Sum"),
-                        metricFor("BackupSuccess", "validation", "Sum")))
+                        metricFor(cfg, "BackupSuccess", "incremental", "Sum"),
+                        metricFor(cfg, "BackupSuccess", "full", "Sum"),
+                        metricFor(cfg, "BackupSuccess", "validation", "Sum")))
                 .build();
 
         GraphWidget durationWidget = GraphWidget.Builder.create()
                 .title("Backup Duration (Seconds)").width(12).height(6)
                 .left(List.<IMetric>of(
-                        metricFor("BackupDuration", "incremental", "Average"),
-                        metricFor("BackupDuration", "full", "Average"),
-                        metricFor("BackupDuration", "validation", "Average")))
+                        metricFor(cfg, "BackupDuration", "incremental", "Average"),
+                        metricFor(cfg, "BackupDuration", "full", "Average"),
+                        metricFor(cfg, "BackupDuration", "validation", "Average")))
                 .build();
 
         backupDashboard.addWidgets(successWidget, durationWidget);
@@ -525,8 +550,8 @@ public class BackupStrategyStack extends Stack {
         GraphWidget objectsWidget = GraphWidget.Builder.create()
                 .title("Objects Backed Up").width(12).height(6)
                 .left(List.<IMetric>of(
-                        metricFor("ObjectsBackedUp", "incremental", "Sum"),
-                        metricFor("ObjectsBackedUp", "full", "Sum")))
+                        metricFor(cfg, "ObjectsBackedUp", "incremental", "Sum"),
+                        metricFor(cfg, "ObjectsBackedUp", "full", "Sum")))
                 .build();
 
         GraphWidget storageWidget = GraphWidget.Builder.create()
@@ -563,45 +588,36 @@ public class BackupStrategyStack extends Stack {
         backupDashboard.addWidgets(lambdaPerfWidget, errorLogsWidget);
 
         // ------------------------------------------------------------------
-        // Cross-region replication (conditional - see class javadoc)
+        // Cross-region replication to the bucket in DisasterRecoveryStack
         // ------------------------------------------------------------------
-        Bucket drBucket = null;
-        Role crossRegionReplicationRole = null;
-
         if (cfg.enableCrossRegionReplication) {
-            drBucket = Bucket.Builder.create(this, "DRBucket")
-                    .bucketName((projectName + "-dr-backup-" + environment + "-" + randomIdSuffix))
-                    .encryption(BucketEncryption.S3_MANAGED)
-                    .bucketKeyEnabled(true)
-                    .versioned(true)
-                    .blockPublicAccess(BlockPublicAccess.BLOCK_ALL)
-                    .lifecycleRules(List.of(LifecycleRule.builder()
-                            .id("DRBackupLifecycleRule")
-                            .enabled(true)
-                            .transitions(backupTransitions)
-                            .build()))
-                    .removalPolicy(RemovalPolicy.RETAIN)
-                    .build();
-            Tags.of(drBucket).add("Purpose", "DisasterRecovery");
+            if (cfg.disasterRecoveryRegion.equals(this.getRegion())) {
+                throw new IllegalArgumentException("disasterRecoveryRegion must differ from the primary region ("
+                        + this.getRegion() + ")");
+            }
 
-            crossRegionReplicationRole = Role.Builder.create(this, "CrossRegionReplicationRole")
+            IBucket drBucket = Bucket.fromBucketName(this, "DRBucket",
+                    DisasterRecoveryStack.bucketName(cfg, this.getAccount()));
+
+            Role crossRegionReplicationRole = Role.Builder.create(this, "CrossRegionReplicationRole")
                     .roleName(projectName + "-replication-role-" + environment)
                     .assumedBy(new ServicePrincipal("s3.amazonaws.com"))
                     .build();
 
             crossRegionReplicationRole.addToPolicy(PolicyStatement.Builder.create()
                     .effect(Effect.ALLOW)
-                    .actions(List.of("s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl"))
-                    .resources(List.of(backupBucket.arnForObjects("*")))
-                    .build());
-            crossRegionReplicationRole.addToPolicy(PolicyStatement.Builder.create()
-                    .effect(Effect.ALLOW)
-                    .actions(List.of("s3:ListBucket"))
+                    .actions(List.of("s3:GetReplicationConfiguration", "s3:ListBucket"))
                     .resources(List.of(backupBucket.getBucketArn()))
                     .build());
             crossRegionReplicationRole.addToPolicy(PolicyStatement.Builder.create()
                     .effect(Effect.ALLOW)
-                    .actions(List.of("s3:ReplicateObject", "s3:ReplicateDelete"))
+                    .actions(List.of("s3:GetObjectVersionForReplication", "s3:GetObjectVersionAcl",
+                            "s3:GetObjectVersionTagging"))
+                    .resources(List.of(backupBucket.arnForObjects("*")))
+                    .build());
+            crossRegionReplicationRole.addToPolicy(PolicyStatement.Builder.create()
+                    .effect(Effect.ALLOW)
+                    .actions(List.of("s3:ReplicateObject", "s3:ReplicateDelete", "s3:ReplicateTags"))
                     .resources(List.of(drBucket.arnForObjects("*")))
                     .build());
 
@@ -627,11 +643,18 @@ public class BackupStrategyStack extends Stack {
 
             CfnBucket cfnBackupBucket = (CfnBucket) backupBucket.getNode().getDefaultChild();
             cfnBackupBucket.addPropertyOverride("ReplicationConfiguration", replicationConfig);
+
+            output("CrossRegionReplicationRoleArn", "ARN of the cross-region replication role",
+                    crossRegionReplicationRole.getRoleArn());
+            output("DRS3ConsoleURL", "URL to view the DR bucket in the S3 console",
+                    "https://s3.console.aws.amazon.com/s3/buckets/" + drBucket.getBucketName()
+                            + "?region=" + cfg.disasterRecoveryRegion + "&tab=objects");
         }
 
         // ------------------------------------------------------------------
         // Outputs
         // ------------------------------------------------------------------
+        output("SourceBucketName", "Name of the S3 bucket to upload files to", sourceBucket.getBucketName());
         output("BackupBucketName", "Name of the primary backup S3 bucket", backupBucket.getBucketName());
         output("BackupBucketArn", "ARN of the primary backup S3 bucket", backupBucket.getBucketArn());
         output("AccessLogBucketName", "Name of the access log S3 bucket", accessLogBucket.getBucketName());
@@ -665,16 +688,28 @@ public class BackupStrategyStack extends Stack {
         output("LifecyclePolicyDetails", "Storage lifecycle transitions configured",
                 "Standard -> IA (" + cfg.transitionToIADays + "d) -> Glacier (" + cfg.transitionToGlacierDays
                         + "d) -> Deep Archive (" + cfg.transitionToDeepArchiveDays + "d)");
+    }
 
-        if (drBucket != null && crossRegionReplicationRole != null) {
-            output("DRBucketName", "Name of the disaster recovery S3 bucket", drBucket.getBucketName());
-            output("DRBucketArn", "ARN of the disaster recovery S3 bucket", drBucket.getBucketArn());
-            output("CrossRegionReplicationRoleArn", "ARN of the cross-region replication role",
-                    crossRegionReplicationRole.getRoleArn());
-            output("DRS3ConsoleURL", "URL to view the DR bucket in the S3 console",
-                    "https://s3.console.aws.amazon.com/s3/buckets/" + drBucket.getBucketName()
-                            + "?region=" + cfg.disasterRecoveryRegion + "&tab=objects");
-        }
+    /** Moves backups to cheaper storage as they age; shared with the DR bucket. */
+    static LifecycleRule backupLifecycleRule(String id, Config cfg) {
+        return LifecycleRule.builder()
+                .id(id)
+                .enabled(true)
+                .transitions(List.of(
+                        Transition.builder().storageClass(StorageClass.INFREQUENT_ACCESS)
+                                .transitionAfter(Duration.days(cfg.transitionToIADays)).build(),
+                        Transition.builder().storageClass(StorageClass.GLACIER)
+                                .transitionAfter(Duration.days(cfg.transitionToGlacierDays)).build(),
+                        Transition.builder().storageClass(StorageClass.DEEP_ARCHIVE)
+                                .transitionAfter(Duration.days(cfg.transitionToDeepArchiveDays)).build()))
+                .noncurrentVersionTransitions(List.of(
+                        NoncurrentVersionTransition.builder().storageClass(StorageClass.INFREQUENT_ACCESS)
+                                .transitionAfter(Duration.days(cfg.transitionToIADays)).build(),
+                        NoncurrentVersionTransition.builder().storageClass(StorageClass.GLACIER)
+                                .transitionAfter(Duration.days(cfg.transitionToGlacierDays)).build()))
+                .noncurrentVersionExpiration(Duration.days(cfg.retainObjectsAfterDeletionDays))
+                .abortIncompleteMultipartUploadAfter(Duration.days(7))
+                .build();
     }
 
     private void output(String id, String description, String value) {
@@ -700,11 +735,12 @@ public class BackupStrategyStack extends Stack {
         return result;
     }
 
-    private static Metric metricFor(String metricName, String backupType, String statistic) {
+    private static Metric metricFor(Config cfg, String metricName, String backupType, String statistic) {
         return Metric.Builder.create()
                 .namespace("BackupStrategy")
                 .metricName(metricName)
-                .dimensionsMap(Map.of("BackupType", backupType))
+                .dimensionsMap(Map.of(
+                        "Project", cfg.projectName, "Environment", cfg.environment, "BackupType", backupType))
                 .statistic(statistic)
                 .period(Duration.minutes(5))
                 .build();
