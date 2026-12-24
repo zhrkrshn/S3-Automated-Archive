@@ -10,7 +10,7 @@ import software.amazon.awscdk.StackProps;
  * tuned per-deploy, e.g.:
  *
  * <pre>
- *   cdk deploy \
+ *   cdk deploy --all \
  *     -c projectName=my-backups \
  *     -c environment=prod \
  *     -c notificationEmail=ops@example.com \
@@ -18,7 +18,7 @@ import software.amazon.awscdk.StackProps;
  * </pre>
  *
  * Any value not supplied on the command line (or in cdk.json/cdk.context.json)
- * falls back to the same default the CloudFormation parameter used.
+ * falls back to the default in {@link BackupStrategyStack.Config}.
  */
 public class BackupStrategyApp {
 

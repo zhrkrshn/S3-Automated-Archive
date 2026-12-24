@@ -138,7 +138,7 @@ any you leave out return to their defaults.
 
 | Option | Default | Allowed values |
 |---|---|---|
-| `projectName` | `backup-strategy` | Lowercase letters, numbers, hyphens |
+| `projectName` | `backup-strategy` | Lowercase letters, numbers, hyphens. With replication on, about 24 characters at most, depending on the environment and DR region. |
 | `environment` | `dev` | `dev`, `test`, `staging`, `prod` |
 | `notificationEmail` | *(none)* | An email address |
 
@@ -244,6 +244,9 @@ settings.
   is about to run out of time stops and reports a failure. The next incremental
   run continues where it stopped, but a full backup starts again, so a very
   large `weekly/` folder needs a different approach.
+- **One deployment per account and region.** The stack names are fixed, so
+  deploying `prod` over `dev` changes the existing stacks instead of adding new
+  ones. Use a separate AWS account or region for each environment.
 - **Failed runs are not retried automatically.** The next scheduled run tries again.
 - **The alarms detect failed runs, not missing ones.** If a schedule is turned
   off, nothing alerts you.

@@ -73,8 +73,8 @@ import java.util.Map;
  *   <li>CloudFormation {@code Parameters} become typed fields on {@link Config},
  *       supplied to the stack constructor (the idiomatic CDK equivalent -
  *       resolved at synthesis time instead of deploy time). {@link #validate}
- *       enforces the same allowed-value / min / max constraints the template
- *       declared via {@code AllowedValues}/{@code AllowedPattern}/{@code MinValue}/{@code MaxValue}.</li>
+ *       rejects invalid values, as {@code AllowedValues}/{@code MinValue}/{@code MaxValue}
+ *       did in the template.</li>
  *   <li>CloudFormation {@code Conditions} become plain Java {@code if} statements,
  *       since {@link Config} values are known when the app synthesizes.</li>
  *   <li>The {@code RandomId} custom resource is reimplemented against the CDK
