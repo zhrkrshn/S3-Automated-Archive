@@ -51,7 +51,6 @@ import software.amazon.awscdk.services.sns.Topic;
 import software.amazon.awscdk.services.sns.subscriptions.EmailSubscription;
 import software.constructs.Construct;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -297,15 +296,6 @@ public class BackupStrategyStack extends Stack {
 
         Bucket backupBucket = backupBucketBuilder.build();
         Tags.of(backupBucket).add("Purpose", "PrimaryBackup");
-
-        // S3 -> CloudWatch Logs event notification (no native L2 helper for a
-        // CloudWatch Logs destination, so this uses an L1 property override).
-        CfnBucket cfnBackupBucket = (CfnBucket) backupBucket.getNode().getDefaultChild();
-        List<Object> cloudWatchConfigurations = new ArrayList<>();
-        cloudWatchConfigurations.add(map(
-                "Event", "s3:ObjectCreated:*",
-                "CloudWatchConfiguration", map("LogGroupName", backupLogGroup.getLogGroupName())));
-        cfnBackupBucket.addPropertyOverride("NotificationConfiguration.CloudWatchConfigurations", cloudWatchConfigurations);
 
         // ------------------------------------------------------------------
         // SNS notification topic
@@ -626,14 +616,17 @@ public class BackupStrategyStack extends Stack {
                     "Status", "Enabled",
                     "Priority", 1,
                     "Filter", map("Prefix", "backups/"),
+                    // Required with Filter. Disabled so that deletions in the
+                    // primary bucket do not hide the DR copies.
+                    "DeleteMarkerReplication", map("Status", "Disabled"),
                     "Destination", destination);
 
             Map<String, Object> replicationConfig = map(
                     "Role", crossRegionReplicationRole.getRoleArn(),
                     "Rules", List.of(replicationRule));
 
+            CfnBucket cfnBackupBucket = (CfnBucket) backupBucket.getNode().getDefaultChild();
             cfnBackupBucket.addPropertyOverride("ReplicationConfiguration", replicationConfig);
-            cfnBackupBucket.getNode().addDependency(crossRegionReplicationRole);
         }
 
         // ------------------------------------------------------------------
@@ -652,7 +645,7 @@ public class BackupStrategyStack extends Stack {
                 "https://" + this.getRegion() + ".console.aws.amazon.com/cloudwatch/home?region=" + this.getRegion()
                         + "#dashboards:name=" + backupDashboard.getDashboardName());
         output("BackupLogGroupKMSKeyId", "KMS Key ID for CloudWatch logs encryption", backupLogGroupKmsKey.getKeyId());
-        output("BackupLogGroupKMSKeyAlias", "KMS Key Alias for CloudWatch logs encryption", backupLogGroupKmsKeyAlias.getAliasName());
+        output("BackupLogGroupKMSKeyAliasName", "KMS Key Alias for CloudWatch logs encryption", backupLogGroupKmsKeyAlias.getAliasName());
         output("BackupLambdaRoleArn", "ARN of the backup Lambda execution role", backupLambdaRole.getRoleArn());
         output("S3ConsoleURL", "URL to view the backup bucket in the S3 console",
                 "https://s3.console.aws.amazon.com/s3/buckets/" + backupBucket.getBucketName()

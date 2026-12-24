@@ -9,10 +9,9 @@ It is a port of an existing CloudFormation template, which is not included in
 this repository.
 
 > [!WARNING]
-> **This project does not build or deploy as committed.** Fix the
-> [blocking issues](#blocking-issues) first. The backup Lambda is also
-> demo-grade: it copies **at most 10 objects per run**. Do not rely on it for
-> real data without reading [Known issues](#known-issues).
+> The backup Lambda is demo-grade: it copies **at most 10 objects per run**. Do
+> not rely on it for real data without reading [Known issues](#known-issues).
+> The stack builds and passes template checks, but has not been deployed to AWS.
 
 ## Contents
 
@@ -90,8 +89,7 @@ generates a random suffix, so that bucket names are unique.
 
 ### Deploy
 
-After fixing the [blocking issues](#blocking-issues), run these from the
-`backup-strategy-cdk` directory:
+Run these from the `backup-strategy-cdk` directory:
 
 ```bash
 cd backup-strategy-cdk
@@ -192,22 +190,8 @@ fixed name, so delete it before redeploying with the same `projectName` and
 
 ## Known issues
 
-The blocking issues were found by building the project, generating its template,
-and checking that template with `cfn-lint`. The rest come from reading the code.
-The stack has not been deployed to AWS.
-
-### Blocking issues
-
-| # | Problem | Where | Fix |
-|---|---|---|---|
-| 1 | Maven cannot read `pom.xml`, because XML comments may not contain `--`. | The `cdk --version` comment in `pom.xml` | Reword the comment. |
-| 2 | `cdk synth` fails because the ID `BackupLogGroupKMSKeyAlias` is used twice. | `BackupStrategyStack.java`, outputs section | Rename the output. |
-| 3 | CloudFormation does not support `CloudWatchConfigurations` on S3 buckets. | `BackupStrategyStack.java`, primary bucket section | Remove the override. |
-| 4 | The backup bucket and the replication role's policy depend on each other. | `BackupStrategyStack.java`, replication section | Remove the explicit `addDependency` call. |
-| 5 | The replication rule has a `Filter` but no `DeleteMarkerReplication`. | Same section | Add `DeleteMarkerReplication`. |
-
-Issues 4 and 5 apply only when replication is on. To avoid them, deploy with
-`-c enableCrossRegionReplication=false`.
+These come from reading the code. The generated template passes `cfn-lint` with
+no errors, but the stack has not been deployed to AWS.
 
 ### Backup limitations
 
@@ -217,6 +201,9 @@ Issues 4 and 5 apply only when replication is on. To avoid them, deploy with
   loses both.
 - **The DR bucket is in the same region** as the primary, so it does not protect
   against a regional outage. That would need a second stack in another region.
+- **Replication is missing permissions.** The replication role lacks
+  `s3:GetReplicationConfiguration`, which S3 requires, so expect no objects to
+  reach the DR bucket until it is added.
 - **Archived source files cannot be copied.** Once a file in `daily/` or
   `weekly/` reaches Glacier (90 days by default), any run that tries to copy it
   fails.
