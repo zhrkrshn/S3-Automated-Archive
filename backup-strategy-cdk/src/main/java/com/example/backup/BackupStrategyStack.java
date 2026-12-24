@@ -624,7 +624,6 @@ public class BackupStrategyStack extends Stack {
 
             CfnBucket cfnBackupBucket = (CfnBucket) backupBucket.getNode().getDefaultChild();
             cfnBackupBucket.addPropertyOverride("ReplicationConfiguration", replicationConfig);
-            cfnBackupBucket.getNode().addDependency(crossRegionReplicationRole);
         }
 
         // ------------------------------------------------------------------
