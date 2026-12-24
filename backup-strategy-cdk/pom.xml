@@ -14,8 +14,8 @@
     <maven.compiler.target>11</maven.compiler.target>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <!-- Keep in sync with the CDK CLI version used to deploy (`cdk version`) -->
-    <cdk.version>2.170.0</cdk.version>
-    <constructs.version>10.3.0</constructs.version>
+    <cdk.version>2.279.0</cdk.version>
+    <constructs.version>10.8.1</constructs.version>
     <junit.version>5.10.2</junit.version>
   </properties>
 
